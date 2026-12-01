@@ -7,7 +7,7 @@ const fsMocks = vi.hoisted(() => ({ existsSync: vi.fn((_path: string) => false) 
 const readCredentialsFile = vi.hoisted(() => vi.fn());
 
 import { execFile } from "child_process";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadProviderSource } from "../src/core/provider-source.js";
 import { createQuotaStore } from "../src/core/store.js";
@@ -665,11 +665,13 @@ describe("Claude CLI probe", () => {
     },
   );
 
-  it("reports unauthenticated Claude CLI status without reading OAuth credentials", async () => {
+  it("reports unauthenticated Claude CLI status without asking the usage endpoint", async () => {
+    setProcessPlatform("linux");
     mockExecSequence([
       CLI_VERSION,
       { code: 1, stderr: "Not logged in. Run `claude auth login` to continue." },
     ]);
+    readFileMock.mockRejectedValue(ENOENT_ERROR);
 
     const diagnostics = await getAnthropicDiagnostics();
 
@@ -679,7 +681,8 @@ describe("Claude CLI probe", () => {
     expect(diagnostics.quotaSupported).toBe(false);
     expect(diagnostics.message).toContain("claude auth login");
     await expect(hasAnthropicCredentialsConfigured()).resolves.toBe(false);
-    expect(readFileMock).not.toHaveBeenCalled();
+    // No stored login to refresh, so the Claude CLI runs only for the probe.
+    expect(execFileMock).toHaveBeenCalledTimes(2);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -1622,8 +1625,10 @@ describe("Anthropic runtime credentials", () => {
   });
 
   it("does not count a stored Anthropic login when Claude Code is signed out", async () => {
+    setProcessPlatform("linux");
     mockOpenCodeLogin("account-a");
     mockExecSequence([CLI_VERSION, { stdout: JSON.stringify({ authenticated: false }) }]);
+    readFileMock.mockRejectedValue(ENOENT_ERROR);
     const ctx = context({ currentProviderID: "claude-code" });
 
     await expect(anthropicProvider.isAvailable(ctx)).resolves.toBe(false);
@@ -1633,5 +1638,109 @@ describe("Anthropic runtime credentials", () => {
       accounts: [],
     });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("Claude CLI login refresh", () => {
+  const NOW_MS = Date.parse("2026-07-10T12:00:00.000Z");
+  const CLI_SIGNED_OUT: ExecSequenceStep = { stdout: JSON.stringify({ authenticated: false }) };
+  const CLI_COST: ExecSequenceStep = { stdout: "Current session: 0% used\n" };
+
+  function storedLogin(accessToken: string, expiresAt: number, refreshToken?: string): string {
+    return JSON.stringify({
+      claudeAiOauth: { accessToken, expiresAt, ...(refreshToken ? { refreshToken } : {}) },
+    });
+  }
+
+  const EXPIRED = storedLogin("expired-token", NOW_MS - 60_000, "refresh-secret");
+  const FRESH = storedLogin("fresh-token", NOW_MS + 8 * 3_600_000, "rotated-refresh-secret");
+
+  function refreshCalls() {
+    return execFileMock.mock.calls.filter(([, args]) => (args as string[]).includes("/cost"));
+  }
+
+  beforeEach(() => {
+    useFakeNow();
+    setProcessPlatform("linux");
+  });
+
+  it("lets the Claude CLI refresh a login that reads as signed out, then probes again", async () => {
+    mockExecSequence([CLI_VERSION, CLI_SIGNED_OUT, CLI_COST, CLI_VERSION, CLI_AUTHENTICATED]);
+    readFileMock.mockResolvedValueOnce(EXPIRED).mockResolvedValue(FRESH);
+    fetchResponseMock.mockResolvedValue(mockResponse(200, USAGE_10_20));
+
+    const diagnostics = await getAnthropicDiagnostics();
+
+    expect(diagnostics.authStatus).toBe("authenticated");
+    expect(diagnostics.quota?.five_hour?.percentRemaining).toBe(90);
+    expect(bearerTokensSent()).toEqual(["Bearer fresh-token"]);
+    const [refresh] = refreshCalls();
+    expect(refresh?.[0]).toBe("claude");
+    expect(refresh?.[1]).toEqual(["-p", "/cost"]);
+    expect(refresh?.[2]).toMatchObject({ cwd: tmpdir(), timeout: 60_000, windowsHide: true });
+    expect(JSON.stringify(diagnostics)).not.toMatch(/secret|token"/u);
+  });
+
+  it("refreshes an expired token before the usage request of a signed-in Claude CLI", async () => {
+    mockExecSequence([CLI_VERSION, CLI_AUTHENTICATED, CLI_COST]);
+    readFileMock
+      .mockResolvedValueOnce(EXPIRED)
+      .mockResolvedValueOnce(EXPIRED)
+      .mockResolvedValue(FRESH);
+    fetchResponseMock.mockResolvedValue(mockResponse(200, USAGE_10_20));
+
+    const diagnostics = await getAnthropicDiagnostics();
+
+    expect(diagnostics.quotaSource).toBe("claude-credentials-oauth-api");
+    expect(bearerTokensSent()).toEqual(["Bearer fresh-token"]);
+    expect(refreshCalls()).toHaveLength(1);
+  });
+
+  it("starts the Claude CLI at most once every five minutes per credentials location", async () => {
+    // The CLI cannot refresh (offline, say): the token stays expired.
+    mockExecSequence([
+      ...authenticatedWithoutQuotaSteps(1),
+      CLI_COST,
+      ...authenticatedWithoutQuotaSteps(1),
+      ...authenticatedWithoutQuotaSteps(1),
+      CLI_COST,
+    ]);
+    readFileMock.mockResolvedValue(EXPIRED);
+    fetchResponseMock.mockImplementation(async () => mockResponse(401, "expired"));
+
+    await getAnthropicDiagnostics();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await getAnthropicDiagnostics();
+    expect(refreshCalls()).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await getAnthropicDiagnostics();
+    expect(refreshCalls()).toHaveLength(2);
+  });
+
+  it.each([
+    ["has no refresh token", storedLogin("expired-token", NOW_MS - 60_000)],
+    ["has not expired", storedLogin("valid-token", NOW_MS + 3_600_000, "refresh-secret")],
+    ["has no expiry", JSON.stringify({ claudeAiOauth: { accessToken: "t", refreshToken: "r" } })],
+  ])("leaves a login alone that %s", async (_label, credentials) => {
+    mockExecSequence(authenticatedWithoutQuotaSteps(1));
+    readFileMock.mockResolvedValue(credentials);
+    fetchResponseMock.mockResolvedValue(mockResponse(200, USAGE_10_20));
+
+    await getAnthropicDiagnostics();
+
+    expect(refreshCalls()).toHaveLength(0);
+  });
+
+  it("shares one refresh between concurrent probes of different Claude CLI paths", async () => {
+    mockExecSequence([CLI_VERSION, CLI_SIGNED_OUT, CLI_VERSION, CLI_SIGNED_OUT, CLI_COST]);
+    readFileMock.mockResolvedValue(EXPIRED);
+
+    await Promise.all([
+      hasAnthropicCredentialsConfigured({ binaryPath: "/usr/bin/claude" }),
+      hasAnthropicCredentialsConfigured({ binaryPath: "/opt/claude" }),
+    ]);
+
+    expect(refreshCalls()).toHaveLength(1);
   });
 });

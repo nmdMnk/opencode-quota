@@ -12,7 +12,7 @@ import { execFile } from "child_process";
 import { createHash } from "crypto";
 import { existsSync } from "fs";
 import { readFile } from "fs/promises";
-import { homedir } from "os";
+import { homedir, tmpdir } from "os";
 import { join } from "path";
 
 import type { ErrorFacts } from "../core/errors.js";
@@ -30,6 +30,16 @@ const DEFAULT_CLAUDE_BINARY = "claude";
 /** How `binaryPath` reads when the default `claude` ran from PATH. */
 const CLAUDE_ON_PATH_DISPLAY = "claude (PATH)";
 const CLAUDE_COMMAND_TIMEOUT_MS = 3_000;
+/**
+ * `claude -p /cost` is a local command: it makes no model request, but Claude Code refreshes an
+ * expired OAuth login when it starts, writing the new tokens itself.
+ */
+const CLAUDE_REFRESH_ARGS = ["-p", "/cost"];
+const CLAUDE_REFRESH_TIMEOUT_MS = 60_000;
+/** Claude Code refreshes a token this close to its expiry; the probe uses the same margin. */
+const CLAUDE_TOKEN_EXPIRY_MARGIN_MS = 5 * 60_000;
+/** At most one Claude CLI refresh per credentials location in this long. */
+const CLAUDE_REFRESH_MIN_INTERVAL_MS = 5 * 60_000;
 const ANTHROPIC_DIAGNOSTICS_TTL_MS = 5_000;
 const ANTHROPIC_OAUTH_BACKOFF_BASE_MS = 30_000;
 const ANTHROPIC_OAUTH_COOLDOWN_MAX_MS = 15 * 60_000;
@@ -161,12 +171,18 @@ type ProbeResult<T> = { value: T; reuseUntilMs?: number };
 
 type ProbeCacheEntry<T> = { value: T; expiresAtMs: number } | { inFlight: Promise<ProbeResult<T>> };
 
-type AnthropicCredentialsAccess =
-  | { state: "configured"; accessToken: string }
-  | { state: "unavailable"; detail: string };
+/** Claude's stored OAuth login: its token, when it expires, and whether Claude can refresh it. */
+type ClaudeStoredLogin = {
+  state: "configured";
+  accessToken: string;
+  expiresAtMs?: number;
+  refreshable: boolean;
+};
+
+type AnthropicCredentialsAccess = ClaudeStoredLogin | { state: "unavailable"; detail: string };
 
 type ClaudeCredentialSourceResult =
-  | { state: "configured"; accessToken: string }
+  | ClaudeStoredLogin
   | { state: "not-found"; location: string }
   | { state: "unavailable"; detail: string };
 
@@ -466,12 +482,21 @@ function buildAnthropicNoQuotaDiagnosticsMessage(detail?: string): string {
     : ANTHROPIC_NO_QUOTA_MESSAGE;
 }
 
-function extractClaudeCredentialsAccessToken(data: unknown): string | undefined {
+function extractClaudeStoredLogin(data: unknown): ClaudeStoredLogin | undefined {
   const root = asRecord(data);
   for (const candidate of [asRecord(root?.["claudeAiOauth"]), asRecord(root?.["oauth"]), root]) {
     for (const key of ["accessToken", "access_token", "token"]) {
-      const token = nonEmptyString(candidate?.[key]);
-      if (token) return token;
+      const accessToken = nonEmptyString(candidate?.[key]);
+      if (!accessToken) continue;
+      const expiresAtMs = finiteNumber(candidate?.["expiresAt"] ?? candidate?.["expires_at"]);
+      const refreshable =
+        nonEmptyString(candidate?.["refreshToken"] ?? candidate?.["refresh_token"]) !== undefined;
+      return {
+        state: "configured",
+        accessToken,
+        ...(expiresAtMs === undefined ? {} : { expiresAtMs }),
+        refreshable,
+      };
     }
   }
   return undefined;
@@ -489,13 +514,12 @@ function parseClaudeCredentials(
   const trimmed = content.trim();
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
     return source.allowPlainText && trimmed
-      ? { state: "configured", accessToken: trimmed }
+      ? { state: "configured", accessToken: trimmed, refreshable: false }
       : missing;
   }
 
   try {
-    const accessToken = extractClaudeCredentialsAccessToken(JSON.parse(trimmed));
-    return accessToken ? { state: "configured", accessToken } : missing;
+    return extractClaudeStoredLogin(JSON.parse(trimmed)) ?? missing;
   } catch (error) {
     return {
       state: "unavailable",
@@ -507,15 +531,16 @@ function parseClaudeCredentials(
 async function runCommand(
   file: string,
   args: string[],
-  options: { windowsVerbatimArguments?: boolean } = {},
+  options: { windowsVerbatimArguments?: boolean; timeoutMs?: number; cwd?: string } = {},
 ): Promise<CommandResult> {
   return await new Promise<CommandResult>((resolve) => {
-    execFile(
+    const child = execFile(
       file,
       args,
       {
         encoding: "utf8",
-        timeout: CLAUDE_COMMAND_TIMEOUT_MS,
+        timeout: options.timeoutMs ?? CLAUDE_COMMAND_TIMEOUT_MS,
+        ...(options.cwd ? { cwd: options.cwd } : {}),
         maxBuffer: 1024 * 1024,
         // Without a console of its own (`opencode serve --service`), Windows shows one per child.
         windowsHide: true,
@@ -541,6 +566,8 @@ async function runCommand(
         });
       },
     );
+    // No input: `claude -p` otherwise waits 3s for stdin before it runs.
+    child?.stdin?.end();
   });
 }
 
@@ -613,6 +640,71 @@ async function readClaudeOAuthAccessToken(): Promise<AnthropicCredentialsAccess>
       unavailableDetails[0] ??
       `Claude OAuth credentials not found in ${notFoundLocations.join(" or ")}.`,
   };
+}
+
+interface ClaudeRefreshState {
+  /** Per credentials location: the last refresh attempt and the one running now. */
+  attempts: Map<string, { startedAtMs: number; inFlight?: Promise<boolean> }>;
+}
+
+// Every loaded copy of the plugin shares the refresh limit, so the Claude CLI starts once.
+const CLAUDE_REFRESH_STATE = Symbol.for("@slkiser/opencode-quota/claude-cli-refresh/v1");
+const claudeRefreshAttempts = ((globalThis as Record<symbol, unknown>)[CLAUDE_REFRESH_STATE] ??= {
+  attempts: new Map(),
+}) as ClaudeRefreshState;
+
+function isClaudeLoginExpired(login: ClaudeStoredLogin, nowMs = Date.now()): boolean {
+  return (
+    login.refreshable &&
+    login.expiresAtMs !== undefined &&
+    login.expiresAtMs <= nowMs + CLAUDE_TOKEN_EXPIRY_MARGIN_MS
+  );
+}
+
+/**
+ * Lets the Claude CLI refresh an expired Claude login. Only Claude Code refreshes its OAuth token,
+ * and only when it runs, so a login left alone (overnight, say) outlives its access token. The
+ * credentials are never written here: Claude Code rotates the refresh token, and a second writer
+ * could sign it out. Runs at most once per credentials location every few minutes.
+ *
+ * Returns whether the stored login is now valid.
+ */
+async function refreshExpiredClaudeLogin(binaryPath: string): Promise<boolean> {
+  const before = await readClaudeOAuthAccessToken();
+  if (before.state !== "configured" || !isClaudeLoginExpired(before)) return false;
+
+  const key = claudeCredentialsPath();
+  const attempt = claudeRefreshAttempts.attempts.get(key);
+  if (attempt?.inFlight) return await attempt.inFlight;
+  const nowMs = Date.now();
+  if (attempt && nowMs - attempt.startedAtMs < CLAUDE_REFRESH_MIN_INTERVAL_MS) return false;
+
+  const inFlight = (async () => {
+    const invocation = buildClaudeCommandInvocation(binaryPath, CLAUDE_REFRESH_ARGS);
+    await runCommand(invocation.file, invocation.args, {
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+      timeoutMs: CLAUDE_REFRESH_TIMEOUT_MS,
+      // Claude records a session per folder; keep it out of the folder OpenCode runs in.
+      cwd: tmpdir(),
+    });
+    const after = await readClaudeOAuthAccessToken();
+    return after.state === "configured" && !isClaudeLoginExpired(after);
+  })().catch(() => false);
+  const entry: { startedAtMs: number; inFlight?: Promise<boolean> } = {
+    startedAtMs: nowMs,
+    inFlight,
+  };
+  claudeRefreshAttempts.attempts.set(key, entry);
+  try {
+    return await inFlight;
+  } finally {
+    delete entry.inFlight;
+  }
+}
+
+/** The command that runs the Claude CLI the local probe found, or null when none was found. */
+function claudeCommandPath(local: AnthropicLocalDiagnostics): string | null {
+  return local.binaryPath === CLAUDE_ON_PATH_DISPLAY ? DEFAULT_CLAUDE_BINARY : local.binaryPath;
 }
 
 /** Records a 429 for this token and returns how long the usage probe stays paused. */
@@ -942,6 +1034,7 @@ export function clearAnthropicDiagnosticsCacheForTests(): void {
   anthropicOAuthCooldowns.clear();
   anthropicOAuthInFlight.clear();
   anthropicOAuthRecent.clear();
+  claudeRefreshAttempts.attempts.clear();
 }
 
 /**
@@ -982,9 +1075,19 @@ async function getCachedAnthropicLocalDiagnostics(
   return await getCachedProbe(
     localDiagnosticsCache,
     claudeProbeCacheKey(resolvedBinaryPath),
-    async () => ({
-      value: await probeAnthropicLocalDiagnostics(resolvedBinaryPath),
-    }),
+    async () => {
+      const local = await probeAnthropicLocalDiagnostics(resolvedBinaryPath);
+      // An expired Claude login reads as signed out until Claude Code refreshes it.
+      const commandPath = claudeCommandPath(local);
+      if (
+        local.authStatus === "unauthenticated" &&
+        commandPath &&
+        (await refreshExpiredClaudeLogin(commandPath))
+      ) {
+        return { value: await probeAnthropicLocalDiagnostics(resolvedBinaryPath) };
+      }
+      return { value: local };
+    },
   );
 }
 
@@ -1032,7 +1135,16 @@ async function probeAnthropicDiagnostics(
     return { value: buildDiagnostics(local, { quotaSource: "none", message: local.message }) };
   }
 
-  const credentials = await readClaudeOAuthAccessToken();
+  let credentials = await readClaudeOAuthAccessToken();
+  const commandPath = claudeCommandPath(local);
+  if (
+    credentials.state === "configured" &&
+    isClaudeLoginExpired(credentials) &&
+    commandPath &&
+    (await refreshExpiredClaudeLogin(commandPath))
+  ) {
+    credentials = await readClaudeOAuthAccessToken();
+  }
   if (credentials.state !== "configured") {
     return {
       value: buildDiagnostics(local, {
