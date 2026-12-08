@@ -1,0 +1,323 @@
+name: Publish quota-dist Git branch
+
+# OpenCode installs npm Git refs with ignoreScripts: true, so the source branch (which does
+# not track `dist/`) is not installable as-is. This workflow verifies each pushed source commit
+# of work/quota-rpc-retry and fast-forwards the dedicated `quota-dist` branch with an installable
+# package tree: sanitized package.json + the built files listed in `files`.
+#
+# Consumers reference: github:nmdMnk/opencode-quota#quota-dist
+# (or git+https://github.com/nmdMnk/opencode-quota.git#quota-dist).
+
+on:
+  push:
+    branches: [work/quota-rpc-retry]
+  workflow_dispatch:
+
+# Serialize publications. A newer queued run replaces an older queued one; a running
+# publication is never cancelled half-way.
+concurrency:
+  group: publish-quota-dist-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  SOURCE_REPOSITORY: nmdMnk/opencode-quota
+  SOURCE_REF: refs/heads/work/quota-rpc-retry
+  DIST_BRANCH: quota-dist
+
+jobs:
+  build:
+    # Only the owned fork, only the expected source branch, only push/manual dispatch.
+    if: >-
+      github.repository == 'nmdMnk/opencode-quota' &&
+      github.ref == 'refs/heads/work/quota-rpc-retry' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout source commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Assert source repository and ref
+        run: |
+          if [ "$GITHUB_REPOSITORY" != "$SOURCE_REPOSITORY" ] || [ "$GITHUB_REF" != "$SOURCE_REF" ]; then
+            echo "Refusing to build from $GITHUB_REPOSITORY@$GITHUB_REF." >&2
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "Checked-out commit does not match the event SHA." >&2
+            exit 1
+          fi
+
+      - name: Use Node.js 24.x
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.x
+
+      # Installs Vite+ and the pnpm version in package.json `packageManager`, then
+      # `vp install --frozen-lockfile` with the pnpm store cached by lockfile hash.
+      - name: Install dependencies
+        uses: voidzero-dev/setup-vp@68f39c78aaf39be468cabd2afb09c162574c84af # v1.21.2
+        with:
+          node-manager: false
+          cache: true
+          run-install: |
+            args: ["--frozen-lockfile"]
+
+      - name: Run canonical verification
+        run: pnpm verify
+
+      - name: Pack and audit exact npm artifact once
+        run: pnpm run pack:release-package package-artifacts
+
+      - name: Require exactly one package tarball
+        run: |
+          shopt -s nullglob
+          TARBALLS=(package-artifacts/*.tgz)
+          if [ "${#TARBALLS[@]}" -ne 1 ]; then
+            echo "Expected exactly one package tarball, found ${#TARBALLS[@]}." >&2
+            exit 1
+          fi
+
+      - name: Upload exact npm artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: quota-dist-package
+          path: package-artifacts/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: >-
+      github.repository == 'nmdMnk/opencode-quota' &&
+      github.ref == 'refs/heads/work/quota-rpc-retry' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      # Git database used only to read source history and to push the distribution ref.
+      # No source code is executed in this job.
+      - name: Checkout source commit (history only)
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Use Node.js 24.x
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.x
+
+      - name: Download exact npm artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: quota-dist-package
+          path: ${{ runner.temp }}/package-artifacts
+
+      - name: Stage package tree
+        id: stage
+        env:
+          ARTIFACTS: ${{ runner.temp }}/package-artifacts
+          STAGE: ${{ runner.temp }}/quota-dist-stage
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REPOSITORY" != "$SOURCE_REPOSITORY" ] || [ "$GITHUB_REF" != "$SOURCE_REF" ]; then
+            echo "Refusing to publish from $GITHUB_REPOSITORY@$GITHUB_REF." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          TARBALLS=("$ARTIFACTS"/*.tgz)
+          if [ "${#TARBALLS[@]}" -ne 1 ]; then
+            echo "Expected exactly one package tarball, found ${#TARBALLS[@]}." >&2
+            exit 1
+          fi
+          if [ -e "$STAGE" ]; then
+            echo "Staging directory already exists: $STAGE" >&2
+            exit 1
+          fi
+          mkdir "$STAGE"
+          # npm tarballs root everything under `package/`; refuse absolute or parent paths.
+          if tar -tzf "${TARBALLS[0]}" | grep -Ev '^package/' | grep -q .; then
+            echo "Tarball contains entries outside package/." >&2
+            exit 1
+          fi
+          if tar -tzf "${TARBALLS[0]}" | grep -Eq '(^|/)\.\.(/|$)'; then
+            echo "Tarball contains parent-directory entries." >&2
+            exit 1
+          fi
+          tar -xzf "${TARBALLS[0]}" -C "$STAGE" --strip-components=1 --no-same-owner
+          echo "dir=$STAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Sanitize and verify package manifest
+        env:
+          STAGE: ${{ steps.stage.outputs.dir }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'EOF'
+          import { readFileSync, writeFileSync, existsSync, statSync } from "node:fs";
+          import { join } from "node:path";
+
+          const stage = process.env.STAGE;
+          const manifestPath = join(stage, "package.json");
+          const pkg = JSON.parse(readFileSync(manifestPath, "utf8"));
+
+          // A Git dependency with lifecycle scripts makes npm run them (and install devDependencies
+          // for `prepare`). The distribution branch ships prebuilt output, so drop build-only fields.
+          delete pkg.scripts;
+          delete pkg.devDependencies;
+          delete pkg.packageManager;
+
+          const fail = (message) => {
+            console.error(message);
+            process.exit(1);
+          };
+
+          if (!Array.isArray(pkg.files) || !pkg.files.includes("dist")) {
+            fail("package.json `files` must include dist.");
+          }
+
+          const targets = new Set();
+          const collect = (value) => {
+            if (typeof value === "string") targets.add(value);
+            else if (value && typeof value === "object") Object.values(value).forEach(collect);
+          };
+          collect(pkg.main);
+          collect(pkg.types);
+          collect(pkg.bin);
+          collect(pkg.exports);
+          if (targets.size === 0) fail("No runtime entry points declared.");
+
+          for (const target of targets) {
+            const path = join(stage, target);
+            if (!target.startsWith("./dist/") || !existsSync(path) || !statSync(path).isFile()) {
+              fail(`Declared entry point is missing from the package: ${target}`);
+            }
+          }
+
+          writeFileSync(manifestPath, `${JSON.stringify(pkg, null, 2)}\n`);
+          console.log(`Verified ${targets.size} entry points for ${pkg.name}@${pkg.version}.`);
+          EOF
+
+      - name: Verify Git install packlist matches the staged tree
+        env:
+          STAGE: ${{ steps.stage.outputs.dir }}
+        working-directory: ${{ steps.stage.outputs.dir }}
+        run: |
+          set -euo pipefail
+          npm pack --dry-run --json --ignore-scripts > "$RUNNER_TEMP/packlist.json"
+          node --input-type=module <<'EOF'
+          import { readFileSync, readdirSync } from "node:fs";
+          import { join, relative } from "node:path";
+
+          const stage = process.env.STAGE;
+          const [report] = JSON.parse(readFileSync(join(process.env.RUNNER_TEMP, "packlist.json"), "utf8"));
+          const packed = new Set(report.files.map((file) => file.path));
+
+          const staged = new Set();
+          const walk = (dir) => {
+            for (const entry of readdirSync(dir, { withFileTypes: true })) {
+              const full = join(dir, entry.name);
+              if (entry.isDirectory()) walk(full);
+              else staged.add(relative(stage, full).split("\\").join("/"));
+            }
+          };
+          walk(stage);
+
+          const missing = [...staged].filter((path) => !packed.has(path));
+          const extra = [...packed].filter((path) => !staged.has(path));
+          if (missing.length || extra.length) {
+            console.error("npm packlist differs from the staged tree.");
+            console.error("Not packed:", missing);
+            console.error("Packed but not staged:", extra);
+            process.exit(1);
+          }
+          if (!packed.has("package.json") || ![...packed].some((path) => path.startsWith("dist/"))) {
+            console.error("Packlist lacks package.json or dist/.");
+            process.exit(1);
+          }
+          console.log(`Packlist verified: ${packed.size} files.`);
+          EOF
+
+      - name: Commit and fast-forward quota-dist
+        env:
+          STAGE: ${{ steps.stage.outputs.dir }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+        run: |
+          set -euo pipefail
+
+          PARENT=""
+          if git ls-remote --exit-code --heads origin "$DIST_BRANCH" >/dev/null; then
+            git fetch --no-tags origin "+refs/heads/$DIST_BRANCH:refs/remotes/origin/$DIST_BRANCH"
+            PARENT="$(git rev-parse "refs/remotes/origin/$DIST_BRANCH^{commit}")"
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then
+              echo "git ls-remote failed with exit code $status." >&2
+              exit "$status"
+            fi
+            echo "Branch $DIST_BRANCH does not exist yet; creating the first distribution commit."
+          fi
+
+          if [ -n "$PARENT" ]; then
+            PREVIOUS_SOURCE="$(git log -1 --format='%(trailers:key=Source-Commit,valueonly)' "$PARENT" | tr -d '[:space:]')"
+            if [ -n "$PREVIOUS_SOURCE" ] && [ "$PREVIOUS_SOURCE" != "$GITHUB_SHA" ] \
+              && git cat-file -e "$PREVIOUS_SOURCE^{commit}" 2>/dev/null \
+              && git merge-base --is-ancestor "$GITHUB_SHA" "$PREVIOUS_SOURCE"; then
+              echo "$DIST_BRANCH already ships newer source $PREVIOUS_SOURCE; skipping older $GITHUB_SHA."
+              exit 0
+            fi
+          fi
+
+          # Build the tree from the staging directory through a temporary index; no checkout,
+          # worktree, or deletion is involved.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/quota-dist.index"
+          if [ -e "$GIT_INDEX_FILE" ]; then
+            echo "Temporary index already exists: $GIT_INDEX_FILE" >&2
+            exit 1
+          fi
+          git -C "$STAGE" --git-dir="$GITHUB_WORKSPACE/.git" --work-tree="$STAGE" \
+            -c core.autocrlf=false -c core.sparseCheckout=false add --all --force -- .
+          TREE="$(git --git-dir="$GITHUB_WORKSPACE/.git" write-tree)"
+          unset GIT_INDEX_FILE
+
+          if [ -n "$PARENT" ] && [ "$(git rev-parse "$PARENT^{tree}")" = "$TREE" ]; then
+            echo "Package tree is unchanged from $PARENT; nothing to publish."
+            exit 0
+          fi
+
+          VERSION="$(node -p "require(process.env.STAGE + '/package.json').version")"
+          MESSAGE="$(printf 'quota-dist: %s from %s\n\nSource-Commit: %s\nSource-Ref: %s\nWorkflow-Run: %s\n' \
+            "$VERSION" "${GITHUB_SHA:0:12}" "$GITHUB_SHA" "$GITHUB_REF" "$RUN_URL")"
+
+          if [ -n "$PARENT" ]; then
+            COMMIT="$(printf '%s\n' "$MESSAGE" | git commit-tree "$TREE" -p "$PARENT")"
+          else
+            COMMIT="$(printf '%s\n' "$MESSAGE" | git commit-tree "$TREE")"
+          fi
+
+          # Non-force push: the remote rejects anything that is not a fast-forward of PARENT.
+          git push origin "$COMMIT:refs/heads/$DIST_BRANCH"
+
+          {
+            echo "### quota-dist published"
+            echo ""
+            echo "- Distribution commit: \`$COMMIT\`"
+            echo "- Source commit: \`$GITHUB_SHA\`"
+            echo "- Install spec: \`github:$GITHUB_REPOSITORY#$DIST_BRANCH\`"
+          } >> "$GITHUB_STEP_SUMMARY"
